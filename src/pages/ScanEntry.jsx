@@ -104,20 +104,56 @@ export default function ScanEntry({ history, location }) {
   const DEFAULT_ID_DOC = 'https://images.unsplash.com/photo-1584438784894-089d6a62b8fa?w=600';
 
   const html5QrCodeRef = useRef(null);
+  const fileInputRef = useRef(null);
 
   const cleanDecodedCode = (text) => {
     if (!text) return '';
-    let str = text.trim();
-    if (str.startsWith('{')) {
+    let str = String(text).trim();
+
+    // 1. Parse JSON payload e.g. {"passCode":"PASS-114805", ...}
+    if ((str.startsWith('{') && str.endsWith('}')) || str.includes('passCode') || str.includes('pass_code')) {
       try {
-        const obj = JSON.parse(str);
-        return obj.pass_code || obj.passCode || obj.code || obj.id || str;
+        const jsonMatch = str.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          const obj = JSON.parse(jsonMatch[0]);
+          const code = obj.passCode || obj.pass_code || obj.code || obj.pass || obj.id;
+          if (code) return String(code).trim();
+        }
       } catch (e) {}
     }
-    if (str.includes('/')) {
-      const parts = str.split('/');
-      return parts[parts.length - 1] || str;
+
+    // 2. Parse URL with query parameters e.g. https://.../?pass=PASS-114805 or &code=...
+    if (str.includes('pass=') || str.includes('code=') || str.includes('passCode=')) {
+      const match = str.match(/(?:pass|code|passCode|pass_code)=([A-Za-z0-9_-]+)/i);
+      if (match && match[1]) {
+        return match[1].trim();
+      }
     }
+
+    // 3. Parse URL paths e.g. https://.../pass/PASS-114805
+    if (str.includes('/pass/') || str.includes('/pass-details/')) {
+      const match = str.match(/\/(?:pass|pass-details)\/([A-Za-z0-9_-]+)/i);
+      if (match && match[1]) {
+        return match[1].trim();
+      }
+    }
+
+    // 4. If URL without specific param, take the last path segment (strip trailing slashes, hashes, queries)
+    if (str.startsWith('http://') || str.startsWith('https://')) {
+      try {
+        const urlObj = new URL(str);
+        const lastPart = urlObj.pathname.split('/').filter(Boolean).pop();
+        if (lastPart && (lastPart.toUpperCase().startsWith('PASS-') || /^\d{6}$/.test(lastPart))) {
+          return lastPart;
+        }
+      } catch (e) {}
+    }
+
+    // 5. If pure 6 digits, normalize to PASS-XXXXXX
+    if (/^\d{6}$/.test(str)) {
+      return `PASS-${str}`;
+    }
+
     return str;
   };
 
@@ -137,19 +173,92 @@ export default function ScanEntry({ history, location }) {
 
       html5QrCodeRef.current = new Html5Qrcode('qr-reader');
       setIsScanning(true);
-      await html5QrCodeRef.current.start(
-        { facingMode: 'environment' },
-        { fps: 10, qrbox: { width: 220, height: 220 } },
-        (decodedText) => {
-          const code = cleanDecodedCode(decodedText);
-          stopScanner();
-          handleVerifyByCode(code);
+
+      const qrConfig = {
+        fps: 15,
+        qrbox: (viewfinderWidth, viewfinderHeight) => {
+          const minEdge = Math.min(viewfinderWidth, viewfinderHeight);
+          return {
+            width: Math.floor(minEdge * 0.8),
+            height: Math.floor(minEdge * 0.8),
+          };
         },
-        () => {}
-      );
+        aspectRatio: 1.0,
+      };
+
+      const onScanSuccess = (decodedText) => {
+        const code = cleanDecodedCode(decodedText);
+        stopScanner();
+        handleVerifyByCode(code);
+      };
+
+      let started = false;
+      // 1. Try environment (back camera) first
+      try {
+        await html5QrCodeRef.current.start(
+          { facingMode: 'environment' },
+          qrConfig,
+          onScanSuccess,
+          () => {}
+        );
+        started = true;
+      } catch (envErr) {
+        console.warn('Environment facing camera start failed, attempting user-facing camera...', envErr);
+      }
+
+      // 2. Try user-facing camera (laptops / desktops / front camera)
+      if (!started) {
+        try {
+          await html5QrCodeRef.current.start(
+            { facingMode: 'user' },
+            qrConfig,
+            onScanSuccess,
+            () => {}
+          );
+          started = true;
+        } catch (userErr) {
+          console.warn('User facing camera start failed, enumerating cameras...', userErr);
+        }
+      }
+
+      // 3. Fallback to enumerated devices
+      if (!started) {
+        const devices = await Html5Qrcode.getCameras();
+        if (devices && devices.length > 0) {
+          const selectedCam = devices[devices.length - 1].id;
+          await html5QrCodeRef.current.start(
+            selectedCam,
+            qrConfig,
+            onScanSuccess,
+            () => {}
+          );
+          started = true;
+        } else {
+          throw new Error('No available camera found on this device.');
+        }
+      }
     } catch (err) {
       setIsScanning(false);
-      setCameraError('Camera access unavailable or permission denied.');
+      setCameraError('Camera access unavailable or permission denied. You can also upload a photo of the QR code below.');
+    }
+  };
+
+  const handleScanFile = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      let scanner = html5QrCodeRef.current;
+      if (!scanner) {
+        scanner = new Html5Qrcode('qr-reader');
+        html5QrCodeRef.current = scanner;
+      }
+      const decodedText = await scanner.scanFile(file, true);
+      const code = cleanDecodedCode(decodedText);
+      handleVerifyByCode(code);
+    } catch (err) {
+      setToastMsg('Could not read QR code from image. Please ensure the QR code is clearly visible.');
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
@@ -631,6 +740,30 @@ export default function ScanEntry({ history, location }) {
                       <IonIcon slot="start" icon={cameraOutline} />
                       START CAMERA
                     </IonButton>
+                    <div style={{ marginTop: '0.65rem' }}>
+                      <label style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        background: '#f1f5f9',
+                        border: '1.5px solid #cbd5e1',
+                        borderRadius: '8px',
+                        padding: '0.45rem 0.85rem',
+                        fontSize: '0.75rem',
+                        fontWeight: 'bold',
+                        color: '#334155',
+                        cursor: 'pointer'
+                      }}>
+                        📁 Upload / Scan QR Image
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          accept="image/*"
+                          onChange={handleScanFile}
+                          style={{ display: 'none' }}
+                        />
+                      </label>
+                    </div>
                   </div>
                 )}
 
